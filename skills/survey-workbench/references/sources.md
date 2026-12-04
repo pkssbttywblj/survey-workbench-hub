@@ -118,3 +118,36 @@ curl -s -o /dev/null -m 20 -w "%{http_code}\n" "https://doi.org/10.xxxx/xxxx"
 `--sort balanced`（默认）：`相关度×150 + 近5年衰减(450..0) + 被引对数(≤900)`。
 调这三个权重只改 `search_all.score_records`，别在别处再写一套排序。
 `--sort date` 给「只要最新」，`--sort citations` 给「找经典」。
+
+## 7. 穷尽检索与可复现
+
+`harvest.py` 与 `search_all.py` 的分工：前者求全集，后者求够用。
+
+| 项 | `search_all.py` | `harvest.py` |
+|---|---|---|
+| 取数 | 单页、相关性前 N | 逐源翻页直到给不出新条目 |
+| 产出 | `merged.json`（工作集） | `候选池.json` + `检索快照.json` |
+| 用途 | 快速起量、探规模 | 索引表全集、可复现基线 |
+
+**可复现机制**：快照记录检索式、时间窗、各源命中数与键摘要 `digest`。
+默认 `--reuse`，快照在就直接读候选池，不发请求；`--refresh` 才重新检索，
+`--verify` 用来比对候选池与快照是否漂移。同一份快照 → 同一份候选池 → 同一份索引表。
+
+**命中总数按源区分可信度**（`probe_total`）：
+
+| 源 | 总数可信 | 说明 |
+|---|---|---|
+| OpenAlex | 是 | `meta.count` 精确 |
+| EuropePMC / DOAJ / PLOS / Semantic / DataCite / Zenodo | 是 | 各自 `hitCount` / `total` / `numFound` |
+| **Crossref** | **否** | `total-results` 对任何检索式都是百万级（近似全库），不能当分母，显示 `-` |
+
+**翻页上限**：`--max-per-source` 默认 1000/源，到顶标 `capped`——意思是「还有但没抓」，
+不要说成「已经抓全」。要更多就调大或设 0（配合 `--max-pages`）。
+
+**OpenAlex 额度**：免费额度按出口 IP 共享，用尽返回 429（`$0 remaining`）。
+配环境变量 `OPENALEX_API_KEY` 才稳定；没配时把 openalex 从源列表剔除，用
+`crossref,arxiv,europepmc,doaj,plos` 顶上。
+
+**Crossref 检索字段**：`harvest.py` 用 `query.title`（标题匹配）而不是默认的模糊 `query`；
+即便如此 Crossref 仍是相关性检索、没有精确全集边界，所以它的作用是「尽量多地收相关条目」，
+不是「证明收全了」。真正的覆盖率只在可信总数的那几个源上成立。

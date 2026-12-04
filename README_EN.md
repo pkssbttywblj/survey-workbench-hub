@@ -27,19 +27,27 @@ A few ground rules behind how this skill is built:
 Once installed, trigger the skill with `/survey-workbench` or describe your topic and questions directly:
 
 ```text
-Survey the research status of UAV aerodynamic shape optimization by stage. Build a searchable library first, then generate the report and presentation slides.
+Survey the research status of UAV aerodynamic shape optimization by stage. The index
+should cover every paper retrieved for the topic; download the 30 most relevant first,
+then generate the report and presentation slides.
 ```
 
 The skill creates `survey_<topic>/` in the current working directory:
 
 | Output | Path |
 |---|---|
+| Full candidate pool (with abstracts) | `00_索引/候选池.json`, `候选池.csv` |
+| Search snapshot (reproducible) | `00_索引/检索快照.json` (queries, per-source counts, digest) |
 | Archived papers & materials | `01_文献/`, `02_开放资料/` |
 | Parsed full text & tables | `03_解析全文/md/`, `txt/`, `tables/` |
 | Searchable index | `00_索引/索引表.xlsx` (7 sheets) + `library.db` |
 | Pending manual downloads | `05_报告/未获取资料清单.md` (DOI + clickable links) |
 | Survey report | `05_报告/研究现状_<topic>.md` / `.docx` |
 | Presentation deck | `05_报告/<topic>_汇报.pptx` |
+
+The index covers the whole retrieved set: downloaded records use `P###/O###`, index-only records
+use `I###` with status `仅索引`, each carrying an abstract, DOI and link. Download volume does not
+change index coverage; with the same snapshot, everyone gets the same list.
 
 ## 3. Installation & Dependencies
 

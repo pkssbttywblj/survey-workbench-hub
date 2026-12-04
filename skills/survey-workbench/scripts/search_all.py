@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import urllib.parse
@@ -80,15 +81,22 @@ def _pick(*vals):
 
 
 # ------------------------------------------------------------------ 各源实现
-def search_openalex(query, limit, from_date, mailto="", material=False):
+def search_openalex(query, limit, from_date, mailto="", material=False, offset=0):
+    per_page = min(limit, 200)
     filt = [f"from_publication_date:{from_date}"] if from_date else []
     if material:
         filt.append("type:report|dissertation|book|dataset")
-    params = {"search": query, "per-page": str(min(limit, 200))}
+    params = {"search": query, "per-page": str(per_page)}
+    if offset:
+        params["page"] = str(offset // max(1, per_page) + 1)
     if filt:
         params["filter"] = ",".join(filt)
     if mailto:
         params["mailto"] = mailto
+    # 免费额度按 IP 共享，用完会 429；配自己的 key 才稳定
+    key = os.environ.get("OPENALEX_API_KEY", "").strip()
+    if key:
+        params["api_key"] = key
     url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
     data = http_json(url)
     if not data:
@@ -129,10 +137,11 @@ def search_openalex(query, limit, from_date, mailto="", material=False):
     return out
 
 
-def search_crossref(query, limit, from_date, mailto=""):
+def search_crossref(query, limit, from_date, mailto="", offset=0, field="query"):
     params = {
-        "query": query,
+        field: query,
         "rows": str(min(limit, 100)),
+        "offset": str(offset),
         "select": "DOI,title,author,issued,container-title,is-referenced-by-count,type,URL,abstract,link",
     }
     if from_date:
@@ -178,13 +187,13 @@ def search_crossref(query, limit, from_date, mailto=""):
     return out
 
 
-def search_arxiv(query, limit, from_date, **_):
+def search_arxiv(query, limit, from_date, offset=0, **_):
     # 引号短语在 arXiv 上极易 0 命中，改成 AND 逐词更稳
     tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", query)][:6]
     q = " AND ".join(f"all:{t}" for t in tokens) if len(tokens) > 1 else f"all:{query}"
     url = (
         "https://export.arxiv.org/api/query?"
-        + urllib.parse.urlencode({"search_query": q, "max_results": min(limit, 100), "sortBy": "relevance"})
+        + urllib.parse.urlencode({"search_query": q, "max_results": min(limit, 100), "start": offset, "sortBy": "relevance"})
     )
     status, _, data, err = http_get(url, timeout=50)
     if status != 200 or not data:
@@ -224,8 +233,11 @@ def search_arxiv(query, limit, from_date, **_):
     return out
 
 
-def search_europepmc(query, limit, from_date, **_):
-    params = {"query": query, "format": "json", "pageSize": str(min(limit, 100)), "resultType": "core"}
+def search_europepmc(query, limit, from_date, offset=0, **_):
+    page_size = min(limit, 100)
+    params = {"query": query, "format": "json", "pageSize": str(page_size), "resultType": "core"}
+    if offset:
+        params["page"] = str(offset // max(1, page_size) + 1)
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + urllib.parse.urlencode(params)
     data = http_json(url)
     if not data:
@@ -257,8 +269,10 @@ def search_europepmc(query, limit, from_date, **_):
     return out
 
 
-def search_doaj(query, limit, from_date, **_):
-    url = "https://doaj.org/api/search/articles/" + urllib.parse.quote(query) + f"?pageSize={min(limit, 100)}"
+def search_doaj(query, limit, from_date, offset=0, **_):
+    page_size = min(limit, 100)
+    page = offset // max(1, page_size) + 1
+    url = "https://doaj.org/api/search/articles/" + urllib.parse.quote(query) + f"?pageSize={page_size}&page={page}"
     data = http_json(url)
     if not data:
         raise RuntimeError("doaj 无返回")
@@ -291,9 +305,9 @@ def search_doaj(query, limit, from_date, **_):
     return out
 
 
-def search_plos(query, limit, from_date, **_):
+def search_plos(query, limit, from_date, offset=0, **_):
     """PLOS：国内直连可用（实测 --noproxy 200）。纯 OA，PDF 直链可拼。"""
-    params = {"q": query, "rows": str(min(limit, 100)), "wt": "json", "fl": "*,score"}
+    params = {"q": query, "rows": str(min(limit, 100)), "start": str(offset), "wt": "json", "fl": "*,score"}
     if from_date:
         params["fq"] = f"publication_date:[{from_date}T00:00:00Z TO *]"
     url = "https://api.plos.org/search?" + urllib.parse.urlencode(params)
@@ -345,12 +359,13 @@ def search_plos(query, limit, from_date, **_):
     return out
 
 
-def search_datacite(query, limit, from_date, **_):
+def search_datacite(query, limit, from_date, offset=0, **_):
     """DataCite：国内直连可用（实测 --noproxy 200）。DOI 注册库，补数据集/软件/报告/学位论文。
 
     它不是全文库，pdf_url 一般为空；价值在于把非论文资料纳入同一张索引表。
     """
-    params = {"query": query, "page[size]": str(min(limit, 100))}
+    size = min(limit, 100)
+    params = {"query": query, "page[size]": str(size), "page[number]": str(offset // max(1, size) + 1)}
     if from_date:
         params["query"] += f" AND publicationYear:>={from_date[:4]}"
     url = "https://api.datacite.org/dois?" + urllib.parse.urlencode(params)
@@ -412,7 +427,7 @@ def search_datacite(query, limit, from_date, **_):
     return out
 
 
-def search_zenodo(query, limit, from_date, **_):
+def search_zenodo(query, limit, from_date, offset=0, **_):
     params = {"q": query, "size": str(min(limit, 100)), "sort": "mostrecent", "all_versions": "false"}
     url = "https://zenodo.org/api/records?" + urllib.parse.urlencode(params)
     data = http_json(url)
@@ -454,7 +469,7 @@ def search_zenodo(query, limit, from_date, **_):
     return out
 
 
-def search_figshare(query, limit, from_date, **_):
+def search_figshare(query, limit, from_date, offset=0, **_):
     data = http_post_json(
         "https://api.figshare.com/v2/articles/search",
         {"search_for": query, "page_size": min(limit, 100)},
@@ -484,11 +499,11 @@ def search_figshare(query, limit, from_date, **_):
     return out
 
 
-def search_semantic(query, limit, from_date, **_):
+def search_semantic(query, limit, from_date, offset=0, **_):
     fields = "title,authors,year,venue,citationCount,externalIds,abstract,openAccessPdf,publicationTypes"
     url = (
         "https://api.semanticscholar.org/graph/v1/paper/search?"
-        + urllib.parse.urlencode({"query": query, "limit": min(limit, 100), "fields": fields})
+        + urllib.parse.urlencode({"query": query, "limit": min(limit, 100), "offset": offset, "fields": fields})
     )
     data = http_json(url, timeout=40, retries=1)
     if not data:

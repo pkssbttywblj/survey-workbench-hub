@@ -38,7 +38,10 @@ from _common import (  # noqa: E402
     load_json,
     now_str,
     print_table,
+    record_key,
     rel,
+    guess_language,
+    guess_type_code,
     setup_stdout,
 )
 
@@ -47,9 +50,10 @@ CREATE TABLE IF NOT EXISTS docs (
   id TEXT PRIMARY KEY, title TEXT, title_zh TEXT, authors TEXT, year INTEGER,
   venue TEXT, type TEXT, language TEXT, access TEXT, if_ REAL, tier TEXT, tier_source TEXT,
   citations INTEGER, doi TEXT, url TEXT, stored TEXT, md TEXT, note TEXT,
-  relevance INTEGER, tags TEXT, summary TEXT, findings TEXT, status TEXT,
+  relevance INTEGER, tags TEXT, summary TEXT, abstract TEXT, findings TEXT, status TEXT,
   publisher TEXT, channel TEXT, reason TEXT, created_at TEXT,
-  bytes INTEGER, pages INTEGER, chars INTEGER, text_layer TEXT, extract_method TEXT, ocr INTEGER, n_tables INTEGER
+  bytes INTEGER, pages INTEGER, chars INTEGER, text_layer TEXT, extract_method TEXT, ocr INTEGER, n_tables INTEGER,
+  origin TEXT
 );
 CREATE TABLE IF NOT EXISTS tables_ (
   doc_id TEXT, page INTEGER, idx INTEGER, rows INTEGER, cols INTEGER, csv TEXT, head TEXT
@@ -81,6 +85,7 @@ COLS = [
     ("相关度", "relevance", 8),
     ("标签", "tags", 22),
     ("一句话说明", "summary", 40),
+    ("摘要", "abstract", 52),
     ("核心结论", "findings", 40),
     ("状态", "status", 12),
     ("入库时间", "created_at", 18),
@@ -109,6 +114,8 @@ def derive_status(r: dict) -> str:
     看起来像 9 篇下载失败，实际是脚本自己把 Path("") 当成了当前目录。
     """
     has_file = bool(r.get("stored"))
+    if (r.get("origin") or "") == "index_only":
+        return "仅索引"
     raw = (r.get("status") or "").strip()
     if not has_file:
         return "闭源" if raw == "闭源" else "待手动获取"
@@ -186,8 +193,8 @@ def build_db(root: Path, docs: list, tables: list, logs: list) -> sqlite3.Connec
         conn.execute(
             """INSERT OR REPLACE INTO docs VALUES (
                 :id,:title,:title_zh,:authors,:year,:venue,:type,:language,:access,:if_,:tier,:tier_source,
-                :citations,:doi,:url,:stored,:md,:note,:relevance,:tags,:summary,:findings,:status,
-                :publisher,:channel,:reason,:created_at,:bytes,:pages,:chars,:text_layer,:extract_method,:ocr,:n_tables)""",
+                :citations,:doi,:url,:stored,:md,:note,:relevance,:tags,:summary,:abstract,:findings,:status,
+                :publisher,:channel,:reason,:created_at,:bytes,:pages,:chars,:text_layer,:extract_method,:ocr,:n_tables,:origin)""",
             d,
         )
     for t in tables:
@@ -275,7 +282,7 @@ def write_xlsx(root: Path, docs: list, tables: list, logs: list) -> Path:
                 # 只有 DOI 没有落地页的记录，也用 DOI 解析地址填上，别留空
                 val = val or link_of(d)[0]
             cell = ws.cell(row=r, column=c, value=val)
-            cell.alignment = Alignment(vertical="top", wrap_text=key in ("title", "title_zh", "summary", "findings", "tags"))
+            cell.alignment = Alignment(vertical="top", wrap_text=key in ("title", "title_zh", "summary", "abstract", "findings", "tags"))
             if key in ("stored", "md", "note"):
                 if val:
                     cell.hyperlink = href(str(val))
@@ -302,7 +309,7 @@ def write_xlsx(root: Path, docs: list, tables: list, logs: list) -> Path:
     ws2 = wb.create_sheet("待手动获取")
     h2 = ["ID", "标题", "年份", "DOI", "链接", "出版方", "推荐通道", "一键检索", "失败原因", "操作说明", "预计耗时"]
     style_sheet(ws2, h2, [8, 44, 7, 24, 28, 18, 14, 18, 20, 46, 12])
-    pending = [x for x in docs if not x.get("stored")]
+    pending = [x for x in docs if not x.get("stored") and x.get("origin") != "index_only"]
     for r, d in enumerate(pending, 2):
         url, label = link_of(d)
         step = CHANNEL_STEPS.get(channel_of(d), DEFAULT_STEP)
@@ -404,7 +411,7 @@ def write_xlsx(root: Path, docs: list, tables: list, logs: list) -> Path:
         ws7.row_dimensions[r].height = 42
 
     # 行高按内容估算（openpyxl 不会自动 fit），否则换行的标题会叠到下一行
-    fit_row_heights(ws, headers, [c[2] for c in COLS], {"标题", "中文题名", "一句话说明", "核心结论", "标签"})
+    fit_row_heights(ws, headers, [c[2] for c in COLS], {"标题", "中文题名", "一句话说明", "摘要", "核心结论", "标签"})
     fit_row_heights(ws2, h2, [8, 44, 7, 24, 28, 18, 14, 18, 20, 46, 12],
                     {"标题", "DOI", "链接", "出版方", "失败原因", "操作说明"})
     fit_row_heights(ws4, h4, [8, 40, 7, 7, 50, 10, 34, 18], {"表名/首行"})
@@ -424,20 +431,30 @@ def write_xlsx(root: Path, docs: list, tables: list, logs: list) -> Path:
     return out
 
 
-def write_pending_list(root: Path, docs: list) -> Path | None:
+def write_pending_list(root: Path, docs: list, index_only: int = 0) -> Path | None:
     """未获取资料单独出一份可点清单。
 
     为什么不能只放在 Excel 里：用户多半是在浏览器里点着下载，Excel 的 DOI 是纯文本、复制粘贴多一步；
     而且这份清单要能单独发给别人（师兄/文献传递员），得是自解释的。
+
+    只列「已经定位到具体文献但没拿到全文」的部分；仅索引条目数量可能上千，
+    逐条列清单没有意义，它们在索引表里按相关度可查。
     """
     pending = [d for d in docs if not d.get("stored")]
     out = root / "05_报告" / "未获取资料清单.md"
     if not pending:
         # 上一轮生成的清单如果还在，会被当成"当前仍未获取"，必须改写掉而不是留着
-        if out.exists():
-            out.write_text(
-                "# 未获取资料清单\n\n> 本次全部获取成功，无待手动项。\n", encoding="utf-8"
+        if index_only:
+            body = (
+                "# 未获取资料清单\n\n"
+                f"> 库内条目已全部获取。另有 **{index_only} 条仅登记在索引表**（`00_索引/索引表.xlsx`），"
+                "尚未下载；需要时按相关度挑 rank 交给 `acquire.py --ids` 下载。\n"
             )
+        else:
+            body = "# 未获取资料清单\n\n> 本次全部获取成功，无待手动项。\n"
+        if out.exists() or index_only:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(body, encoding="utf-8")
             return out
         return None
 
@@ -523,8 +540,12 @@ def main() -> int:
 
     manifest = load_json(root / DIR_CACHE / "manifest_final.json", default=[]) or []
     if not manifest:
-        print(f"{root}/.cache/manifest_final.json 为空，先跑 organize.py。")
-        return 1
+        # 只有候选池、还没下载任何文件时也应能出索引表（索引先行）
+        probe_pool = load_json(root / DIR_INDEX / "候选池.json", default=[]) or []
+        if not probe_pool:
+            print(f"{root}/.cache/manifest_final.json 为空，且没有候选池；先跑 harvest.py 或 organize.py。")
+            return 1
+        print("尚未下载任何文件，按候选池生成只读索引。")
 
     notes = {}
     note_dir = root / DIR_NOTES
@@ -563,8 +584,10 @@ def main() -> int:
                 "relevance": r.get("relevance") or 0,
                 "tags": note_meta["tags"] or r.get("tags") or "",
                 "summary": note_meta["summary"] or r.get("summary") or "",
+                "abstract": (r.get("abstract") or "")[:1200],
                 "findings": note_meta["findings"] or r.get("findings") or "",
                 "status": derive_status(r),
+                "origin": "library",
                 "publisher": r.get("publisher") or "",
                 "channel": r.get("channel") or "",
                 "reason": r.get("reason") or "",
@@ -579,6 +602,58 @@ def main() -> int:
                 "parse_seconds": parse.get("seconds") or "",
             }
         )
+
+    # 候选池：只登记索引、暂不下载的条目。索引表要覆盖检索全集，
+    # 下载量由 acquire.py --top 控制，两者刻意分开。
+    pool = load_json(root / DIR_INDEX / "候选池.json", default=[]) or []
+    if pool:
+        have = {record_key(r) for r in manifest}
+        n = 0
+        for p in pool:
+            if (p.get("key") or record_key(p)) in have:
+                continue
+            n += 1
+            docs.append(
+                {
+                    "id": f"I{n:03d}",
+                    "title": p.get("title") or "",
+                    "title_zh": p.get("title_zh") or "",
+                    "authors": json.dumps(p.get("authors") or [], ensure_ascii=False),
+                    "year": p.get("year") or "",
+                    "venue": p.get("venue") or "",
+                    "type": guess_type_code(p),
+                    "language": p.get("language") or guess_language(p.get("title") or "", p.get("abstract") or ""),
+                    "access": "未下载",
+                    "if_": None,
+                    "tier": "",
+                    "tier_source": "",
+                    "citations": p.get("citations") or 0,
+                    "doi": p.get("doi") or "",
+                    "url": p.get("url") or "",
+                    "stored": "",
+                    "md": "",
+                    "note": "",
+                    "relevance": p.get("relevance") or 0,
+                    "tags": "",
+                    "summary": "",
+                    "abstract": (p.get("abstract") or "")[:1200],
+                    "findings": "",
+                    "status": "仅索引",
+                    "publisher": p.get("publisher") or "",
+                    "channel": "",
+                    "reason": p.get("reason") or "",
+                    "created_at": "",
+                    "bytes": 0,
+                    "pages": 0,
+                    "chars": 0,
+                    "text_layer": "",
+                    "extract_method": "",
+                    "ocr": 0,
+                    "n_tables": 0,
+                    "parse_seconds": "",
+                    "origin": "index_only",
+                }
+            )
 
     tables = []
     tables_dir = root / DIR_TEXT / "tables"
@@ -605,16 +680,22 @@ def main() -> int:
     logs = load_json(root / DIR_INDEX / "检索记录.json", default=[]) or []
     build_db(root, docs, tables, logs)
     xlsx = write_xlsx(root, docs, tables, logs)
-    pending_md = write_pending_list(root, docs)
+    pending_md = write_pending_list(
+        root,
+        [d for d in docs if d.get("origin") == "library"],
+        index_only=sum(1 for d in docs if d.get("origin") == "index_only"),
+    )
     channel_md = build_channel_guide(root)
 
     ok = sum(1 for d in docs if d["stored"])
+    only_idx = sum(1 for d in docs if d.get("origin") == "index_only")
     print_table(
         ["指标", "数量"],
         [
-            ("总记录", len(docs)),
+            ("总记录（索引覆盖）", len(docs)),
             ("已入库文件", ok),
-            ("待手动获取", len(docs) - ok),
+            ("仅索引未下载", only_idx),
+            ("待手动获取", len(docs) - ok - only_idx),
             ("已解析", sum(1 for d in docs if d["pages"])),
             ("其中多模态", sum(1 for d in docs if d.get("extract_method") == "多模态")),
             ("待多模态提取", sum(1 for d in docs if d["status"] == "待多模态提取")),

@@ -11,24 +11,28 @@ Turn a keyword into a searchable literature library and a grant-style research-s
 - Write "research status and development trends" organized by research stage, earliest to latest
 - Produce a presentation whose logic exactly matches the report
 - Extend coverage to Chinese and institutional databases via 28 one-click search links and optional access guidance
+- **Get the same literature list every time the same topic is run**: index-first with a locked search snapshot
 
 ## Typical Requests
 
 ```text
 Survey the research status of composite curing optimization by stage.
-Download whatever is publicly available, give DOI and access routes for closed papers,
-then produce the report and a presentation.
+The index should cover every retrievable paper on the topic; download the 30 most
+relevant first, give DOI and access routes for closed papers, then produce the report
+and a presentation.
 ```
 
 ## What You Need To Provide
 
 - A research keyword (Chinese or English)
-- Optional: number of papers, date range, whether a PPT is needed, institutional access
+- Optional: download count, date range, whether a PPT is needed, institutional access
 
 ## Outputs
 
 | Output | Location |
 |---|---|
+| **Full candidate pool** | `00_索引/候选池.json` / `.csv` (every retrieved record, with abstracts) |
+| **Search snapshot** | `00_索引/检索快照.json` (queries, per-source counts, digest) |
 | Normalized library | `01_文献/`, `02_开放资料/` |
 | Index | `00_索引/索引表.xlsx`, `library.db` |
 | Manual-download list | `05_报告/未获取资料清单.md` (DOI + one-click search) |
@@ -36,10 +40,15 @@ then produce the report and a presentation.
 | Report | `05_报告/研究现状_<topic>.md` / `.docx` |
 | Presentation | `05_报告/研究现状_<topic>.pptx` |
 
+The index covers the whole retrieved set: downloaded records use `P###/O###`, index-only records
+use `I###` with status `仅索引`, each carrying an abstract, DOI and link. How many files to fetch
+is controlled by `--top` and does not change index coverage.
+
 ## Boundaries
 
 - Institutional login and CAPTCHA are handled by the user; no credentials are stored
 - CNKI/Wanfang/CQVIP use CAPTCHA or JS rendering; the skill gives one-click links, asks about institutional access only once
+- "Full set" means everything the open sources return for the given queries; Crossref has no reliable total, so coverage percentages only appear for sources that report one
 - Scanned pages go through multimodal reading; OCR is opt-in for high-precision tables
 - PPT engine is bundled (CN Academic Spark with templates, icons and route-diagram library, ~102 MB); invoked only when a deck is requested, and it reads from the existing survey results
 
