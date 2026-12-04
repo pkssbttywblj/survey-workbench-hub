@@ -201,6 +201,38 @@ def digest_of(keys) -> str:
     return h.hexdigest()[:16]
 
 
+def fingerprint(queries, from_date, kind, sources, max_pages, max_per_source) -> str:
+    """检索参数指纹。参数一变就不能复用旧候选池。
+
+    为什么需要：只判断「快照文件存在」会让换主题也拿到上一份结果，
+    比结果不一致更糟——用户以为查的是 A，实际拿到的是 B 的集合。
+    """
+    payload = json.dumps(
+        {
+            "queries": [q.strip().lower() for q in queries],
+            "from_date": from_date or "",
+            "kind": kind,
+            "sources": sorted(sources),
+            "max_pages": max_pages,
+            "max_per_source": max_per_source,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def resolve_sources(spec: str, kind: str) -> list[str]:
+    if spec != "all":
+        return [s.strip() for s in spec.split(",") if s.strip()]
+    pool = []
+    if kind in ("paper", "all"):
+        pool += PAPER_SOURCES
+    if kind in ("material", "all"):
+        pool += MATERIAL_SOURCES
+    return list(dict.fromkeys(pool))
+
+
 def write_pool_csv(path: Path, records) -> None:
     cols = ["rank", "year", "type", "title", "authors", "venue", "doi", "url",
             "is_oa", "citations", "relevance", "sources", "in_library"]
@@ -230,14 +262,65 @@ def main() -> int:
     ap.add_argument("--max-per-source", type=int, default=1000,
                     help="每源封顶条数，默认 1000；0 为不封顶，配合 --max-pages 用")
     ap.add_argument("--mailto", default="", help="OpenAlex/Crossref 礼貌池邮箱")
-    ap.add_argument("--reuse", action="store_true", help="快照已存在时直接复用（默认行为）")
+    ap.add_argument("--reuse", action="store_true", help="快照已存在且参数一致时复用（默认行为）")
     ap.add_argument("--refresh", action="store_true", help="忽略已有快照，重新检索")
     ap.add_argument("--verify", action="store_true", help="只校验已有快照与候选池是否一致")
+    ap.add_argument("--force-merge", action="store_true",
+                    help="参数与旧快照不同时，把新结果并入已有候选池而不是整体替换")
+    ap.add_argument("--export", default="", metavar="FILE",
+                    help="把候选池与快照导出成可分发基线（他人 --import 后得到同一份索引）")
+    ap.add_argument("--import", dest="import_from", default="", metavar="FILE",
+                    help="导入他人导出的基线，写入本库后直接 build_index")
     args = ap.parse_args()
 
     root = ensure_tree(find_root(args.root) if args.root else Path.cwd())
     idx = root / DIR_INDEX
     snap_path, pool_path = idx / SNAPSHOT, idx / POOL_JSON
+
+    # ---- 导入基线：让不同人拿到逐条相同的候选池
+    if args.import_from:
+        src = Path(args.import_from).expanduser()
+        if not src.exists():
+            print(f"找不到基线文件：{src}")
+            return 1
+        bundle = load_json(src, default=None) or {}
+        records = bundle.get("records") or []
+        if not records:
+            print("基线文件里没有 records，检查是不是 harvest.py --export 的产物。")
+            return 1
+        save_json(pool_path, records)
+        write_pool_csv(idx / POOL_CSV, records)
+        save_json(root / DIR_CACHE / "search_raw" / "harvest_merged.json", records)
+        save_json(snap_path, bundle.get("snapshot") or {})
+        print(f"已导入基线：{len(records)} 条，摘要 {bundle.get('digest')}，"
+              f"来源 {bundle.get('snapshot', {}).get('created_at', '')}")
+        print("下一步直接 build_index.py；如需核对完整性加 --verify。")
+        return 0
+
+    # ---- 导出基线：把候选池打成可转发的一个文件
+    if args.export:
+        snap = load_json(snap_path, default=None)
+        pool = load_json(pool_path, default=[]) or []
+        if not snap or not pool:
+            print("没有候选池可导出，先跑一次 harvest.py。")
+            return 1
+        bundle = {
+            "version": 1,
+            "kind": "survey-workbench-baseline",
+            "created_at": snap.get("created_at", ""),
+            "digest": snap.get("digest"),
+            "fingerprint": snap.get("fingerprint", ""),
+            "snapshot": snap,
+            "records": pool,
+        }
+        out = Path(args.export).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        save_json(out, bundle)
+        size = out.stat().st_size / 1024
+        print(f"已导出基线 {len(pool)} 条 / {size:.0f} KB → {out}")
+        print(f"摘要 {snap.get('digest')}；把这份文件连同调研主题一起发给别人，"
+              f"对方 --import 后索引表条目与本机一致。")
+        return 0
 
     # ---- 校验模式：只比对，不发请求
     if args.verify:
@@ -247,13 +330,14 @@ def main() -> int:
             print("没有检索快照，先跑一次 harvest.py。")
             return 1
         dg = digest_of([r["key"] for r in pool])
-        same = dg == snap.get("digest")
+        same = dg == snap.get("digest") and len(pool) == (snap.get("deduped") or 0)
         print_table(
             ["项", "值"],
             [
                 ("快照时间", snap.get("created_at", "")),
                 ("检索式", " | ".join(snap.get("queries") or [])),
                 ("时间窗起点", snap.get("from_date") or "不限"),
+                ("参数指纹", snap.get("fingerprint") or "未记录（旧版快照）"),
                 ("候选池条数", len(pool)),
                 ("快照记录条数", snap.get("deduped")),
                 ("快照摘要", snap.get("digest")),
@@ -263,27 +347,41 @@ def main() -> int:
         )
         return 0 if same else 2
 
-    # ---- 复用模式：默认复用，保证不同人拿到同一份集合
-    if snap_path.exists() and not args.refresh:
+    # ---- 复用模式：仅当检索参数完全一致才复用
+    sources = resolve_sources(args.sources, args.kind)
+    fp_now = fingerprint(args.query, args.from_date, args.kind, sources,
+                         args.max_pages, args.max_per_source)
+
+    if snap_path.exists() and not args.refresh and not args.force_merge:
         snap = load_json(snap_path, default={}) or {}
         pool = load_json(pool_path, default=[]) or []
-        print(f"复用已有快照（{snap.get('created_at', '')}）：{len(pool)} 条，摘要 {snap.get('digest')}")
-        print("如需重新检索，加 --refresh。")
+        if not pool:
+            print("快照还在但候选池缺失或为空，无法复用。加 --refresh 重新检索。")
+            return 1
+        # 已知参数集合：顶层 + 历次 --force-merge 的轮次
+        known = {r.get("fingerprint") for r in (snap.get("rounds") or []) if r.get("fingerprint")}
+        if snap.get("fingerprint"):
+            known.add(snap["fingerprint"])
+        if args.query and known and fp_now not in known:
+            old_q = " | ".join(snap.get("queries") or [])
+            new_q = " | ".join(args.query)
+            print("检索参数与已有快照不同，不能直接复用：")
+            print(f"  已有：{old_q}")
+            print(f"  本次：{new_q}")
+            print("请二选一：")
+            print("  --refresh     按本次参数重新检索（旧候选池被替换）")
+            print("  --force-merge 保留旧条目，把本次结果并入")
+            return 3
+        rounds = len(snap.get("rounds") or []) or 1
+        print(f"复用已有快照（{snap.get('created_at', '')}）：{len(pool)} 条，"
+              f"摘要 {snap.get('digest')}")
+        print(f"该检索组合此前已抓过（共 {rounds} 轮检索），未重新发请求。"
+              f"如需更新，加 --refresh。")
         return 0
 
     if not args.query:
         print("至少给一个 --query。")
         return 1
-
-    if args.sources == "all":
-        pool = []
-        if args.kind in ("paper", "all"):
-            pool += PAPER_SOURCES
-        if args.kind in ("material", "all"):
-            pool += MATERIAL_SOURCES
-        sources = list(dict.fromkeys(pool))
-    else:
-        sources = [s.strip() for s in args.sources.split(",") if s.strip()]
 
     print(f"检索式 {len(args.query)} 条 × 源 {len(sources)} 个，开始翻页……")
     raw, stats = harvest(args.query, sources, args.from_date, args.mailto,
@@ -297,6 +395,22 @@ def main() -> int:
         r["doi"] = norm_doi(r.get("doi") or "")
         r.setdefault("abstract", "")
         r["in_library"] = False
+
+    # --force-merge：保留旧条目，把本次结果并进去（用于分多批补不同检索式）
+    merged_in = 0
+    if args.force_merge and pool_path.exists():
+        old = load_json(pool_path, default=[]) or []
+        have_new = {r["key"] for r in records}
+        add_in = 0
+        for r in old:
+            if r.get("key") not in have_new:
+                records.append(r)
+                add_in += 1
+        records.sort(key=lambda r: (-(r.get("relevance") or 0), -(r.get("citations") or 0),
+                                    -(r.get("year") or 0)))
+        for i, r in enumerate(records, 1):
+            r["rank"] = i
+        merged_in = add_in
 
     # 已入库条目回填，避免候选池与库内条目重复计数
     manifest = load_json(root / DIR_CACHE / "manifest_final.json", default=[]) or []
@@ -312,17 +426,56 @@ def main() -> int:
     # 兼容 acquire.py 的输入路径
     save_json(root / DIR_CACHE / "search_raw" / "harvest_merged.json", records)
 
-    snap = {
-        "version": 1,
+    # 轮次历史：--force-merge 会累积多批检索式，只留最后一轮会让旧指纹丢失、下次误拒
+    rounds, first_at = [], now_str()
+    if snap_path.exists() and not args.refresh:
+        prev = load_json(snap_path, default={}) or {}
+        rounds = list(prev.get("rounds") or [])
+        first_at = prev.get("created_at") or first_at
+        if not rounds and prev.get("fingerprint"):
+            rounds = [{
+                "created_at": prev.get("created_at", ""),
+                "queries": prev.get("queries") or [],
+                "from_date": prev.get("from_date", ""),
+                "kind": prev.get("kind", "paper"),
+                "fingerprint": prev.get("fingerprint"),
+                "fetched": prev.get("deduped"),
+                "pool_after": prev.get("deduped"),
+                "digest": prev.get("digest"),
+            }]
+    cur_digest = digest_of([r["key"] for r in records])
+    rounds.append({
         "created_at": now_str(),
-        "queries": args.query,
+        "queries": list(args.query),
+        "from_date": args.from_date,
+        "kind": args.kind,
+        "sources": sorted(sources),
+        "fingerprint": fp_now,
+        "fetched": deduped,
+        "merged_from_previous": merged_in,
+        "pool_after": len(records),
+        "digest": cur_digest,
+    })
+    all_queries = list(dict.fromkeys(
+        [q for r in rounds for q in (r.get("queries") or [])]
+    ))
+
+    snap = {
+        "version": 2,
+        "created_at": first_at,
+        "updated_at": now_str(),
+        "queries": all_queries,
         "from_date": args.from_date,
         "kind": args.kind,
         "sources": stats,
         "raw": len(raw),
-        "deduped": deduped,
+        "deduped": len(records),
+        "fetched_this_round": deduped,
+        "merged_from_previous": merged_in,
         "in_library": hit,
-        "digest": digest_of([r["key"] for r in records]),
+        "fingerprint": fp_now,
+        "rounds": rounds,
+        "digest": cur_digest,
         "policy": "开放源翻页至穷尽；闭源库（CNKI/万方/维普等）不可程序化穷尽，见 05_报告/文献获取指引.md",
     }
     save_json(snap_path, snap)
@@ -339,7 +492,9 @@ def main() -> int:
           v.get("fetched"), pct(v), v.get("pages"), v.get("status", "")[:24])
          for k, v in stats.items()],
     )
-    print(f"\n原始 {len(raw)} 条 → 去重 {deduped} 条 → 候选池 {pool_path}")
+    print(f"\n原始 {len(raw)} 条 → 本轮去重 {deduped} 条"
+          + (f"，并入旧条目 {merged_in} 条" if merged_in else "")
+          + f" → 候选池 {len(records)} 条")
     print(f"其中已入库 {hit} 条；检索快照 {snap_path}")
     print(f"摘要 {snap['digest']}")
     capped = [k for k, v in stats.items() if v.get("capped")]
@@ -348,6 +503,7 @@ def main() -> int:
               f"要更多就调大 --max-per-source 或设 0。")
     print("口径：索引表覆盖上述开放源在给定检索式下的可抓取全集；"
           "闭源库（CNKI/万方/维普等）无法程序化穷尽，走 channels.py 的人工通道。")
+    print(f"要让他人拿到同一份集合：--export baseline.json 发出去，对方 --import 即可。")
     return 0
 
 

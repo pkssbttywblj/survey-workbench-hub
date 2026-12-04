@@ -47,7 +47,20 @@ The skill creates `survey_<topic>/` in the current working directory:
 
 The index covers the whole retrieved set: downloaded records use `P###/O###`, index-only records
 use `I###` with status `仅索引`, each carrying an abstract, DOI and link. Download volume does not
-change index coverage; with the same snapshot, everyone gets the same list.
+change index coverage.
+
+**Results are reproducible.** The snapshot records queries, date window and a parameter fingerprint;
+repeating a call with the same parameters reads the pool without hitting the network, while changed
+parameters are refused instead of silently returning another topic's set. To hand someone the
+identical list:
+
+```bash
+python <S>/harvest.py --root survey_x --export baseline.json   # export
+python <S>/harvest.py --root survey_x --import baseline.json   # import, then build_index
+```
+
+The baseline is a self-contained JSON, a few hundred KB for a few hundred records. Independent runs
+usually agree, but ship the baseline when you need to guarantee it.
 
 ## 3. Installation & Dependencies
 

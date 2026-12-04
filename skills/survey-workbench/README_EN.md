@@ -44,6 +44,12 @@ The index covers the whole retrieved set: downloaded records use `P###/O###`, in
 use `I###` with status `仅索引`, each carrying an abstract, DOI and link. How many files to fetch
 is controlled by `--top` and does not change index coverage.
 
+**Aligning several people on the same list**: `harvest.py --export baseline.json` bundles the
+candidate pool and snapshot into one file; a colleague runs `--import baseline.json` and their
+index matches yours row by row. Independent runs usually agree as well (exhaustive paging is
+more stable than top-N), but if you need to promise "everyone gets the same list", ship the
+baseline instead of relying on coincidence.
+
 ## Boundaries
 
 - Institutional login and CAPTCHA are handled by the user; no credentials are stored
