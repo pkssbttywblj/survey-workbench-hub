@@ -22,6 +22,22 @@ relevant first, give DOI and access routes for closed papers, then produce the r
 and a presentation.
 ```
 
+## A Topic Is Resolved As Concepts, Not One String
+
+"Bayesian optimization for solid rocket motors" is the intersection of two things, not a keyword.
+The skill splits it into concept blocks: every synonym inside a block (`Bayesian optimization`,
+`surrogate model`, `Kriging`), and a local AND check across blocks, so only papers matching both
+sides enter the index.
+
+```bash
+--concept "Bayesian optimization|surrogate model|Kriging" \
+--concept "solid rocket motor|solid propellant|SRM|-switched reluctance"
+```
+
+A leading `-` marks an exclusion term (handy when an abbreviation collides), a leading `+` forces
+an abbreviation to stand on its own. Every indexed record carries the two terms that matched it,
+so each inclusion can be audited.
+
 ## What You Need To Provide
 
 - A research keyword (Chinese or English)

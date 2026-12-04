@@ -21,6 +21,20 @@
 闭源的给 DOI 和获取通道，最后出报告和 PPT。
 ```
 
+## 主题会被拆成概念来查
+
+「贝叶斯优化在固体火箭发动机的应用」不是一个关键词，是两件事的交集。skill 会把它拆成
+概念块：块内列全同义词（`Bayesian optimization` / `surrogate model` / `Kriging` / `代理模型`），
+块间取交集，只有两边都命中的论文才进索引。
+
+```bash
+--concept "Bayesian optimization|surrogate model|Kriging|代理模型" \
+--concept "solid rocket motor|solid propellant|SRM|内弹道|-switched reluctance"
+```
+
+`-` 开头是排除词（缩写撞车时用），`+` 开头强制让缩写独立生效。
+每条进索引的文献都会带上「哪两个词命中了它」，可以逐条核。
+
 ## 你需要提供
 
 - 研究方向关键词（中英文都可以）

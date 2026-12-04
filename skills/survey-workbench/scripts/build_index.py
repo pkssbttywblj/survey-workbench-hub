@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS docs (
   relevance INTEGER, tags TEXT, summary TEXT, abstract TEXT, findings TEXT, status TEXT,
   publisher TEXT, channel TEXT, reason TEXT, created_at TEXT,
   bytes INTEGER, pages INTEGER, chars INTEGER, text_layer TEXT, extract_method TEXT, ocr INTEGER, n_tables INTEGER,
-  origin TEXT
+  match_evidence TEXT, origin TEXT
 );
 CREATE TABLE IF NOT EXISTS tables_ (
   doc_id TEXT, page INTEGER, idx INTEGER, rows INTEGER, cols INTEGER, csv TEXT, head TEXT
@@ -82,6 +82,7 @@ COLS = [
     ("本地文件", "stored", 40),
     ("解析全文", "md", 26),
     ("笔记", "note", 26),
+    ("命中证据", "match_evidence", 34),
     ("相关度", "relevance", 8),
     ("标签", "tags", 22),
     ("一句话说明", "summary", 40),
@@ -90,6 +91,20 @@ COLS = [
     ("状态", "status", 12),
     ("入库时间", "created_at", 18),
 ]
+
+
+def evidence_of(r: dict) -> str:
+    """把 concept_match 拼成可读的一行：命中词 × 命中词（标题/摘要）。
+
+    这是「为什么判它符合条件」的落地证据，用户逐条核对时靠它。
+    """
+    m = r.get("concept_match") or {}
+    if not isinstance(m, dict) or not m:
+        return ""
+    parts = [m[k] for k in sorted(m.keys(), key=lambda x: int(x))]
+    scope = r.get("match_scope") or ""
+    tail = "（标题）" if scope == "title" else ("（摘要）" if scope == "abstract" else "")
+    return " × ".join(parts) + tail
 
 
 def first_author(authors) -> str:
@@ -194,7 +209,7 @@ def build_db(root: Path, docs: list, tables: list, logs: list) -> sqlite3.Connec
             """INSERT OR REPLACE INTO docs VALUES (
                 :id,:title,:title_zh,:authors,:year,:venue,:type,:language,:access,:if_,:tier,:tier_source,
                 :citations,:doi,:url,:stored,:md,:note,:relevance,:tags,:summary,:abstract,:findings,:status,
-                :publisher,:channel,:reason,:created_at,:bytes,:pages,:chars,:text_layer,:extract_method,:ocr,:n_tables,:origin)""",
+                :publisher,:channel,:reason,:created_at,:bytes,:pages,:chars,:text_layer,:extract_method,:ocr,:n_tables,:match_evidence,:origin)""",
             d,
         )
     for t in tables:
@@ -582,6 +597,7 @@ def main() -> int:
                 "md": rel(root / DIR_TEXT / "md" / f"{nid}.md", root) if (root / DIR_TEXT / "md" / f"{nid}.md").exists() else "",
                 "note": rel(note_path, root) if note_path else "",
                 "relevance": r.get("relevance") or 0,
+                "match_evidence": evidence_of(r),
                 "tags": note_meta["tags"] or r.get("tags") or "",
                 "summary": note_meta["summary"] or r.get("summary") or "",
                 "abstract": (r.get("abstract") or "")[:1200],
@@ -633,6 +649,7 @@ def main() -> int:
                     "stored": "",
                     "md": "",
                     "note": "",
+                    "match_evidence": evidence_of(p),
                     "relevance": p.get("relevance") or 0,
                     "tags": "",
                     "summary": "",

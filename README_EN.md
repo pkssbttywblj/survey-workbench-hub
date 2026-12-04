@@ -49,6 +49,23 @@ The index covers the whole retrieved set: downloaded records use `P###/O###`, in
 use `I###` with status `仅索引`, each carrying an abstract, DOI and link. Download volume does not
 change index coverage.
 
+**Topics are queried as concepts, not one long string.** "Bayesian optimization for solid rocket
+motors" is an intersection of two things, so it becomes two concept blocks with synonyms inside:
+
+```bash
+python <S>/harvest.py --root survey_x \
+  --concept "Bayesian optimization|surrogate model|Kriging" \
+  --concept "solid rocket motor|solid propellant|SRM|-switched reluctance"
+```
+
+A single long string fails both ways: strictly-AND sources such as DOAJ return 0 for
+`bayesian optimization solid rocket motor`, while relevance-ranked Crossref dilutes the qualifier —
+9 of its first 20 hits are plain "SRM optimization" with no Bayesian content.
+
+A leading `-` is an exclusion term, a leading `+` lets an abbreviation stand alone. Abbreviations
+require a spelled-out sibling by default: SRM also means switched reluctance motor, surrogate
+robustness measure and spatial reference model.
+
 **Results are reproducible.** The snapshot records queries, date window and a parameter fingerprint;
 repeating a call with the same parameters reads the pool without hitting the network, while changed
 parameters are refused instead of silently returning another topic's set. To hand someone the

@@ -48,6 +48,22 @@
 索引表登记的是检索全集：下载过的记为 `P###/O###`，只登记未下载的记为 `I###`（状态=仅索引），
 每条都带摘要、DOI 和链接。下载多少不影响索引覆盖。
 
+**主题按概念拆，不按一条长串查**。「贝叶斯优化在固体火箭发动机的应用」是两件事的交集，
+要拆成两个概念块，块内列全同义词，块间取交集：
+
+```bash
+python <S>/harvest.py --root survey_x \
+  --concept "Bayesian optimization|surrogate model|Kriging|代理模型" \
+  --concept "solid rocket motor|solid propellant|SRM|-switched reluctance"
+```
+
+只写一条长串会出问题：DOAJ 这类严格 AND 的源对
+`bayesian optimization solid rocket motor` 返回 0 条；Crossref 这类相关性源会把限定词稀释掉，
+前 20 条里有 9 条只是「固体火箭发动机优化」，与贝叶斯无关。
+
+`-` 开头是排除词，`+` 开头强制缩写独立生效。缩写默认要有全称词陪同——SRM 同时是
+固体火箭发动机、开关磁阻电机、代理稳健性度量，不加这条会把电机论文收进火箭发动机的库。
+
 **结果是可复现的**。快照记录检索式、时间窗与参数指纹，同参数重复调用直接读候选池、不再发请求；
 参数变了会拒绝复用，不会把另一个主题的结果当成你的。要让别人拿到同一份清单：
 

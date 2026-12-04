@@ -137,30 +137,63 @@ python <S>/acquire.py --urls "https://xxx/report.pdf" "https://yyy/slides.pptx" 
 **规则：索引表登记全部可检索条目，下载只取一小部分。** 这两件事刻意分开——
 下载多少由 P4 决定，索引覆盖多少由这一步决定。
 
+### 先拆概念块，再检索
+
+把主题拆成 2–3 个「概念」，每个概念列全同义词（中英文、缩写、近义表达）。
+块内是 OR，块间是 AND，只有每块都命中的条目才算符合条件。
+
 ```bash
-# 检索式要写全：中英文各一条，同义词用分号隔开的多条 --query
+# 贝叶斯优化 × 固体火箭发动机
 python <S>/harvest.py --root <R> \
-    --query "unmanned aerial vehicle aerodynamic shape optimization" \
-    --query "UAV aerodynamic optimization surrogate model" \
-    --query "无人机 气动外形 优化" \
-    --from-date 2012-01-01 --max-per-source 1000
+    --concept "Bayesian optimization|surrogate model|Kriging|代理模型" \
+    --concept "solid rocket motor|solid propellant|SRM|内弹道|-switched reluctance" \
+    --from-date 2015-01-01
 ```
 
-它逐源翻页，直到源给不出新条目、翻页上限或条数上限为止，产出三份东西：
+| 写法 | 含义 |
+|---|---|
+| `a|b|c` | 块内同义，命中任一即算该块成立 |
+| `-switched reluctance` | 排除词，命中则整块不成立（治缩写撞车） |
+| `+SRM` | 强制词，让缩写不依赖全称词陪同 |
+
+**为什么不能只写一条长串**：DOAJ 这类严格 AND 的源对
+`bayesian optimization solid rocket motor` 直接返回 0 条；Crossref 这类相关性源会把
+限定词稀释掉——同一条串的前 20 条里，9 条只是「固体火箭发动机优化」，与贝叶斯无关。
+
+**缩写默认要有全称陪同**：SRM 既是固体火箭发动机，也是开关磁阻电机、
+代理稳健性度量、空间参考模型。全大写短词只有同块出现全称词（或写了 `+SRM`）时才采信，
+否则会把这些无关论文收进库。
+
+普通单串检索仍可用 `--query`；与 `--concept` 混用时两者都会发出去。
+
+### 产物
 
 | 产物 | 内容 |
 |---|---|
-| `00_索引/候选池.json` | 全量去重后的条目（含摘要、DOI、链接、来源、相关度） |
-| `00_索引/候选池.csv` | 同上，便于用 Excel 直接看 |
-| `00_索引/检索快照.json` | 检索式、时间窗、各源命中总数与已抓数、**键摘要 digest** |
+| `00_索引/候选池.json` / `.csv` | 通过 AND 校验的条目（含摘要、DOI、链接、来源、命中证据） |
+| `00_索引/候选池_未通过AND.json` | 被剔除的条目，带 `missing_blocks`，用于复查是否误杀 |
+| `00_索引/检索快照.json` | 概念块、组合、各源命中数、AND 过滤统计、指纹与 digest |
+
+每条候选带两个字段说明**为什么判它符合**：`concept_match`（每块命中的具体词）与
+`match_scope`（`title` 标题就能证明，`abstract` 靠摘要补齐）。索引表会带上这两列。
+
+运行结束会打印覆盖矩阵——每块里各同义词分别支撑了多少条。某个词一直是 0，
+要么这个叫法在文献里没人用，要么组合没检索到，需要回头补 `--query`。
+
+### 怎么判断「查全了」
+
+看翻页收益：`--max-pages` 从 1 加到 3，通过条数不再增长，说明该组合已收敛。
+实测「贝叶斯优化 × 固体火箭发动机」在 Crossref+DOAJ 上，1 页 16 条、3 页 15 条——
+这个交叉方向在开放源里就是十几篇的规模，不是没抓到。结论要按这个数字说，
+不要为了显得多而放宽概念。
 
 **可复现分两层，别混着说**：
 
 | 场景 | 是否一致 | 靠什么 |
 |---|---|---|
 | 同一个库重复调用 | **一致** | 快照命中，直接读候选池，不发请求 |
-| 换主题、改时间窗、改源 | 拒绝复用 | 参数指纹不符会返回 3，要求显式 `--refresh` 或 `--force-merge` |
-| 不同人各自从零跑同一检索式 | **通常一致，但不保证** | 穷尽抓取的结果集合由源的全集决定，比 top-N 稳；但源会新增文献，Crossref 排序会抖动，封顶会截断 |
+| 换主题、改时间窗、改源、改概念块 | 拒绝复用 | 参数指纹不符会返回 3，要求显式 `--refresh` 或 `--force-merge` |
+| 不同人各自从零跑同一检索 | **通常一致，但不保证** | 穷尽抓取的结果集合由源的全集决定，比 top-N 稳；但源会新增文献，Crossref 排序会抖动 |
 | 要**确证**不同人拿到同一份 | **一致** | 导出基线分发，对方导入 |
 
 ```bash
@@ -173,11 +206,11 @@ python <S>/harvest.py --root <R2> --import baseline.json     # 他人导入，�
 或需要留一份「某年某月某日检索到的全集」作为评审依据。此时基线文件才是真相源，
 各人自己跑出来的结果只作参考。基线是自包含 JSON（候选池 + 快照），百条量级约几百 KB。
 
-**破坏可复现的三种操作**，做之前要告诉用户：`--refresh`（重新检索，源已变化就会变）、
-`--max-per-source` 封顶（排序抖动导致截断位置不同）、改检索式或时间窗。
+**破坏可复现的操作**，做之前要告诉用户：`--refresh`（重新检索，源已变化就会变）、
+单串模式的 `--max-per-source` 封顶（排序抖动导致截断位置不同）、改检索式 / 概念块 / 时间窗。
 
 输出里的两列必须如实转述：`命中总数` 是源自己报的（Crossref 不报可信数字，显示 `-`），
-`覆盖率` 是已抓/总数。达到 `--max-per-source` 会标 `capped`——那是「还有但没抓」，
+`覆盖率` 是已抓/总数。单串模式达到 `--max-per-source` 会标 `capped`——那是「还有但没抓」，
 **不要说成「已经抓全」**。闭源库（CNKI/万方/维普）无法程序化穷尽，走 `channels.py` 的人工通道。
 
 
@@ -413,7 +446,8 @@ python <S>/table_ocr.py extract --root <R> --id P003
 |---|---|---|
 | `check_env.py` | 依赖/OCR/数据源/Zotero 自检 | `--json` |
 | `search_all.py` | 10 源聚合检索（含 PLOS/DataCite）、去重、排序 | `--kind paper\|material\|all` `--sources` `--limit` |
-| `harvest.py` | 逐源翻页穷尽检索 → 全量候选池 + 可复现快照 | `--query`（可多次） `--max-per-source` `--refresh` `--verify` |
+| `harvest.py` | 穷尽检索 → 候选池 + 可复现快照 + 基线导入导出 | `--concept`（可多次） `--query` `--max-combos` `--export/--import` `--verify` |
+| `concepts.py` | 概念块解析与 AND 命中判定（块内 OR、块间 AND、排除词、缩写规则） | 被 `harvest.py --concept` 调用 |
 | `channels.py` | 28 个中文/机构/开放渠道导航、一键检索、授权引导 | `list` `url` `guide` `ask` `for` |
 | `journal_meta.py` | 影响因子/分区查询与缓存 | `--lookup` `--set` `--pending` |
 | `acquire.py` | 三级通道下载 + 校验 + 失败登记；HTML 原件直接存 | `--top` `--ids` `--urls` `--email` |

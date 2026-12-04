@@ -20,7 +20,9 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +42,15 @@ from _common import (  # noqa: E402
     save_json,
     setup_stdout,
 )
+from concepts import (  # noqa: E402
+    combo_query,
+    coverage_report,
+    describe,
+    expand_combos,
+    match_concepts,
+    missing_blocks,
+    parse_concept,
+)
 from search_all import (  # noqa: E402
     DISPATCH,
     MATERIAL_SOURCES,
@@ -51,6 +62,7 @@ from search_all import (  # noqa: E402
 SNAPSHOT = "检索快照.json"
 POOL_JSON = "候选池.json"
 POOL_CSV = "候选池.csv"
+REJECTED_JSON = "候选池_未通过AND.json"
 
 # 每个源翻页时一页取多少条（多数 API 的上限）
 PAGE_SIZE = {
@@ -159,29 +171,43 @@ def harvest(queries, sources, from_date, mailto, kind, max_pages, max_per_source
 
         fetched, pages, status, capped = 0, 0, "ok", False
         offset = 0
+        consecutive_fail = 0
+        total_fail = 0
         while pages < max_pages:
             page_items = 0
-            failed = False
             for q in queries:
-                try:
-                    items = call_source(src, q, ps, from_date, offset, mailto, kind)
-                except Exception as exc:
-                    status = f"FAIL {exc}"[:120]
-                    failed = True
-                    items = []
+                items = []
+                # 组合模式下每页要发 N 次请求，一次 429 就把整源判死太粗；
+                # 单条重试两次，连续四轮全失败才放弃这个源
+                for attempt in range(3):
+                    try:
+                        items = call_source(src, q, ps, from_date, offset, mailto, kind)
+                        consecutive_fail = 0
+                        break
+                    except Exception as exc:
+                        if attempt < 2:
+                            time.sleep(1.2 * (attempt + 1))
+                            continue
+                        total_fail += 1
+                        consecutive_fail += 1
+                        status = f"FAIL {exc}"[:120]
                 page_items += len(items)
                 raw.extend(items)
+                if consecutive_fail >= 4:
+                    break
             fetched += page_items
             pages += 1
+            if consecutive_fail >= 4:
+                break
             if page_items == 0:
-                if failed and status.startswith("FAIL"):
-                    pass
                 break
             if max_per_source and fetched >= max_per_source:
                 capped = True
                 status = "capped"
                 break
             offset += ps
+        if total_fail and not status.startswith("FAIL"):
+            status = f"ok（{total_fail} 条请求重试后仍失败）"
         stats[src] = {
             "status": status,
             "fetched": fetched,
@@ -201,7 +227,8 @@ def digest_of(keys) -> str:
     return h.hexdigest()[:16]
 
 
-def fingerprint(queries, from_date, kind, sources, max_pages, max_per_source) -> str:
+def fingerprint(queries, from_date, kind, sources, max_pages, max_per_source,
+                concept_specs=None) -> str:
     """检索参数指纹。参数一变就不能复用旧候选池。
 
     为什么需要：只判断「快照文件存在」会让换主题也拿到上一份结果，
@@ -210,6 +237,7 @@ def fingerprint(queries, from_date, kind, sources, max_pages, max_per_source) ->
     payload = json.dumps(
         {
             "queries": [q.strip().lower() for q in queries],
+            "concepts": [c.strip().lower() for c in (concept_specs or [])],
             "from_date": from_date or "",
             "kind": kind,
             "sources": sorted(sources),
@@ -255,10 +283,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="穷尽检索：全量候选池 + 可复现快照")
     ap.add_argument("--root", default="", help="调研库根目录")
     ap.add_argument("--query", action="append", default=[], help="检索式，可多次传入")
+    ap.add_argument("--concept", action="append", default=[],
+                    help="概念块，块内用 | 分隔同义词，块间取交集；可多次传入。"
+                         "例：--concept \"Bayesian optimization|surrogate model|代理模型\" "
+                         "--concept \"solid rocket motor|固体推进剂\"")
+    ap.add_argument("--max-combos", type=int, default=80,
+                    help="概念组合上限，默认 80；0 为不限（块内词多时注意请求量）")
+    ap.add_argument("--keep-all", action="store_true",
+                    help="跳过本地 AND 校验，只登记不筛选（默认会剔除只命中部分概念的条目）")
     ap.add_argument("--from-date", default="", help="YYYY-MM-DD，限定起始时间")
     ap.add_argument("--sources", default="all", help="all 或逗号分隔")
     ap.add_argument("--kind", default="paper", choices=["paper", "material", "all"])
-    ap.add_argument("--max-pages", type=int, default=40, help="每个源最多翻多少页")
+    ap.add_argument("--max-pages", type=int, default=0,
+                    help="每个源最多翻多少页；0 为自动（概念模式 3 页/组合，普通模式 40）")
     ap.add_argument("--max-per-source", type=int, default=1000,
                     help="每源封顶条数，默认 1000；0 为不封顶，配合 --max-pages 用")
     ap.add_argument("--mailto", default="", help="OpenAlex/Crossref 礼貌池邮箱")
@@ -335,7 +372,15 @@ def main() -> int:
             ["项", "值"],
             [
                 ("快照时间", snap.get("created_at", "")),
-                ("检索式", " | ".join(snap.get("queries") or [])),
+                ("检索式", " | ".join((snap.get("queries") or [])[:3])
+                 + (f" …共{len(snap.get('queries') or [])}条" if len(snap.get("queries") or []) > 3 else "")),
+                ("概念块", " × ".join(
+                    f"{len(b.get('terms') or [])}词" if isinstance(b, dict) else f"{len(b)}词"
+                    for b in snap.get("concepts") or [])
+                 or "未使用（普通检索）"),
+                ("AND 过滤", (f"通过 {snap['and_filter'].get('kept')} / "
+                              f"剔除 {snap['and_filter'].get('rejected')}")
+                 if snap.get("and_filter") else "-"),
                 ("时间窗起点", snap.get("from_date") or "不限"),
                 ("参数指纹", snap.get("fingerprint") or "未记录（旧版快照）"),
                 ("候选池条数", len(pool)),
@@ -349,8 +394,15 @@ def main() -> int:
 
     # ---- 复用模式：仅当检索参数完全一致才复用
     sources = resolve_sources(args.sources, args.kind)
-    fp_now = fingerprint(args.query, args.from_date, args.kind, sources,
-                         args.max_pages, args.max_per_source)
+    blocks = [b for b in (parse_concept(c) for c in args.concept) if b.get("terms")]
+    combos = expand_combos(blocks, args.max_combos) if blocks else []
+    queries = [combo_query(c) for c in combos] + list(args.query)
+    # 组合模式下单个检索式已经很窄，两页足够；80 组合 × 40 页会把请求量放大到跑不完
+    max_pages = args.max_pages or (2 if blocks else 40)
+    # 组合模式下每条检索式都要抓，源级封顶没有意义，靠 max_pages 控制量
+    per_source_cap = 0 if blocks else args.max_per_source
+    fp_now = fingerprint(queries, args.from_date, args.kind, sources,
+                         max_pages, per_source_cap, args.concept)
 
     if snap_path.exists() and not args.refresh and not args.force_merge:
         snap = load_json(snap_path, default={}) or {}
@@ -362,9 +414,9 @@ def main() -> int:
         known = {r.get("fingerprint") for r in (snap.get("rounds") or []) if r.get("fingerprint")}
         if snap.get("fingerprint"):
             known.add(snap["fingerprint"])
-        if args.query and known and fp_now not in known:
+        if queries and known and fp_now not in known:
             old_q = " | ".join(snap.get("queries") or [])
-            new_q = " | ".join(args.query)
+            new_q = " | ".join(queries[:6]) + (" …" if len(queries) > 6 else "")
             print("检索参数与已有快照不同，不能直接复用：")
             print(f"  已有：{old_q}")
             print(f"  本次：{new_q}")
@@ -379,21 +431,52 @@ def main() -> int:
               f"如需更新，加 --refresh。")
         return 0
 
-    if not args.query:
-        print("至少给一个 --query。")
+    if not queries:
+        print("至少给一个 --query 或 --concept。")
         return 1
 
-    print(f"检索式 {len(args.query)} 条 × 源 {len(sources)} 个，开始翻页……")
-    raw, stats = harvest(args.query, sources, args.from_date, args.mailto,
-                         args.kind, args.max_pages, args.max_per_source)
+    if blocks:
+        print(f"概念块 {len(blocks)} 个（{describe(blocks)}）→ 组合 {len(combos)} 条")
+    print(f"检索式 {len(queries)} 条 × 源 {len(sources)} 个，开始翻页……")
+    raw, stats = harvest(queries, sources, args.from_date, args.mailto,
+                         args.kind, max_pages, per_source_cap)
     records = merge(raw)
     deduped = len(records)
-    records = score_records(records, " ".join(args.query), "balanced")
-    for i, r in enumerate(records, 1):
-        r["rank"] = i
+
+    # 先给全部记录打键：被过滤的条目也要能对上号、能复查
+    for r in records:
         r["key"] = record_key(r)
         r["doi"] = norm_doi(r.get("doi") or "")
         r.setdefault("abstract", "")
+
+    # 本地 AND 校验：只命中部分概念的不算符合条件，不进候选池
+    rejected, filter_stats = [], {}
+    if blocks and not args.keep_all:
+        kept = []
+        for r in records:
+            m = match_concepts(r.get("title") or "", r.get("abstract") or "", blocks)
+            if m:
+                r["concept_match"] = m["matched"]
+                r["match_scope"] = m["scope"]
+                kept.append(r)
+            else:
+                r["missing_blocks"] = missing_blocks(
+                    r.get("title") or "", r.get("abstract") or "", blocks)
+                rejected.append(r)
+        reason = Counter(tuple(r.get("missing_blocks") or []) for r in rejected)
+        filter_stats = {
+            "before": len(records),
+            "kept": len(kept),
+            "rejected": len(rejected),
+            "reject_ratio": round(len(rejected) / max(1, len(records)), 3),
+            "by_missing_blocks": {",".join(map(str, k)): v for k, v in reason.most_common(6)},
+        }
+        records = kept
+
+    focus = " ".join([b["terms"][0] for b in blocks if b.get("terms")]) if blocks else " ".join(queries)
+    records = score_records(records, focus, "balanced")
+    for i, r in enumerate(records, 1):
+        r["rank"] = i
         r["in_library"] = False
 
     # --force-merge：保留旧条目，把本次结果并进去（用于分多批补不同检索式）
@@ -425,6 +508,9 @@ def main() -> int:
     write_pool_csv(idx / POOL_CSV, records)
     # 兼容 acquire.py 的输入路径
     save_json(root / DIR_CACHE / "search_raw" / "harvest_merged.json", records)
+    if rejected:
+        # 单独留一份，便于复查「是不是误杀」——正文里没写全但确实相关的条目常在这里
+        save_json(idx / REJECTED_JSON, rejected)
 
     # 轮次历史：--force-merge 会累积多批检索式，只留最后一轮会让旧指纹丢失、下次误拒
     rounds, first_at = [], now_str()
@@ -446,7 +532,7 @@ def main() -> int:
     cur_digest = digest_of([r["key"] for r in records])
     rounds.append({
         "created_at": now_str(),
-        "queries": list(args.query),
+        "queries": list(queries),
         "from_date": args.from_date,
         "kind": args.kind,
         "sources": sorted(sources),
@@ -465,6 +551,9 @@ def main() -> int:
         "created_at": first_at,
         "updated_at": now_str(),
         "queries": all_queries,
+        "concepts": blocks,
+        "combos": len(combos),
+        "and_filter": filter_stats,
         "from_date": args.from_date,
         "kind": args.kind,
         "sources": stats,
@@ -495,10 +584,19 @@ def main() -> int:
     print(f"\n原始 {len(raw)} 条 → 本轮去重 {deduped} 条"
           + (f"，并入旧条目 {merged_in} 条" if merged_in else "")
           + f" → 候选池 {len(records)} 条")
+    if filter_stats:
+        print(f"AND 校验：{filter_stats['before']} 条里通过 {filter_stats['kept']} 条，"
+              f"剔除 {filter_stats['rejected']} 条（{filter_stats['reject_ratio'] * 100:.0f}%）；"
+              f"被剔除的见 {REJECTED_JSON}")
+        if filter_stats.get("by_missing_blocks"):
+            miss = "、".join(f"缺块{k}={v}条" for k, v in filter_stats["by_missing_blocks"].items())
+            print(f"  缺块分布：{miss}")
+    if blocks and records:
+        print_table(["概念 · 同义词", "支撑条数"], coverage_report(records, blocks))
     print(f"其中已入库 {hit} 条；检索快照 {snap_path}")
     print(f"摘要 {snap['digest']}")
     capped = [k for k, v in stats.items() if v.get("capped")]
-    if capped:
+    if capped and not blocks:
         print(f"注意：{', '.join(capped)} 达到单源上限 {args.max_per_source} 条，尚未抓完；"
               f"要更多就调大 --max-per-source 或设 0。")
     print("口径：索引表覆盖上述开放源在给定检索式下的可抓取全集；"
